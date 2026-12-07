@@ -1,0 +1,169 @@
+name: Build and Release Blockdesk APKs
+
+# Put this file in the MAIN repo at:  .github/workflows/build-apk.yml
+# Upload the source ZIP (Blockdesk-GitHub-Source.zip) anywhere in the repo (root is fine).
+# Every push that adds/changes a .zip, or a manual run, will:
+#   1. find the ZIP in the repo and extract it
+#   2. build the Admin and Forms APKs
+#   3. publish both APKs as a GitHub Release
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '**.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Build type (release falls back to debug if signing secrets are missing)
+        type: choice
+        default: auto
+        options:
+          - auto
+          - debug
+          - release
+
+permissions:
+  contents: write   # needed to create the GitHub Release
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SRC_DIR: app-src
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---------- 1. Find and extract the ZIP ----------
+      - name: Find and extract source ZIP
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/extract"
+          rm -rf "$tmp" "$SRC_DIR"
+          mkdir -p "$tmp"
+
+          # Look for a ZIP that actually contains a Gradle wrapper (the Blockdesk source).
+          found=""
+          while IFS= read -r -d '' z; do
+            if unzip -l "$z" 2>/dev/null | grep -qE '(^|[ /])gradlew$'; then
+              found="$z"
+              break
+            fi
+          done < <(find . -type f -iname '*.zip' -not -path './.git/*' -not -path "./$SRC_DIR/*" -print0)
+
+          if [[ -n "$found" ]]; then
+            echo "Using ZIP: $found"
+            unzip -q -o "$found" -d "$tmp"
+            gradlew_path=$(find "$tmp" -name gradlew -not -path '*/node_modules/*' -not -path '*/web/*' | head -n1)
+            [[ -n "$gradlew_path" ]] || { echo "::error::ZIP has no gradlew"; exit 1; }
+            mv "$(dirname "$gradlew_path")" "$SRC_DIR"
+          elif [[ -f gradlew ]]; then
+            echo "No ZIP found - project is already extracted in the repo root."
+            mkdir -p "$SRC_DIR"
+            tar --exclude=./.git --exclude="./$SRC_DIR" -cf - . | tar -xf - -C "$SRC_DIR"
+          else
+            echo "::error::No ZIP containing the Blockdesk Android project was found in the repo."
+            exit 1
+          fi
+
+          # unzip can drop the executable bit / .github folder is irrelevant here
+          chmod +x "$SRC_DIR/gradlew"
+          ls -la "$SRC_DIR"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          build-root-directory: app-src
+
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;34.0.0"
+
+      # ---------- 2. Decide debug vs release ----------
+      - name: Choose build type
+        env:
+          REQUESTED: ${{ inputs.variant }}
+          KS: ${{ secrets.BLOCKDESK_KEYSTORE_BASE64 }}
+          SP: ${{ secrets.BLOCKDESK_STORE_PASSWORD }}
+          KA: ${{ secrets.BLOCKDESK_KEY_ALIAS }}
+          KP: ${{ secrets.BLOCKDESK_KEY_PASSWORD }}
+        run: |
+          set -eu
+          have_secrets=false
+          if [[ -n "$KS" && -n "$SP" && -n "$KA" && -n "$KP" ]]; then have_secrets=true; fi
+          variant="${REQUESTED:-auto}"
+          case "$variant" in
+            auto|"") if $have_secrets; then variant=release; else variant=debug; fi ;;
+            release) if ! $have_secrets; then
+                       echo "::warning::Signing secrets missing - building debug APKs instead."
+                       variant=debug
+                     fi ;;
+          esac
+          echo "VARIANT=$variant" >> "$GITHUB_ENV"
+          echo "Building: $variant"
+
+      # ---------- 3. Build ----------
+      - name: Build debug APKs
+        if: env.VARIANT == 'debug'
+        working-directory: app-src
+        run: bash gradlew --no-daemon -PbuildNumber="$GITHUB_RUN_NUMBER" assembleAdminDebug assembleBlockDebug
+
+      - name: Build signed release APKs
+        if: env.VARIANT == 'release'
+        working-directory: app-src
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BLOCKDESK_KEYSTORE_BASE64 }}
+          BLOCKDESK_STORE_PASSWORD: ${{ secrets.BLOCKDESK_STORE_PASSWORD }}
+          BLOCKDESK_KEY_ALIAS: ${{ secrets.BLOCKDESK_KEY_ALIAS }}
+          BLOCKDESK_KEY_PASSWORD: ${{ secrets.BLOCKDESK_KEY_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          export BLOCKDESK_KEYSTORE="$RUNNER_TEMP/blockdesk-upload.jks"
+          trap 'rm -f "$BLOCKDESK_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$BLOCKDESK_KEYSTORE"
+          bash gradlew --no-daemon -PbuildNumber="$GITHUB_RUN_NUMBER" assembleAdminRelease assembleBlockRelease
+
+      # ---------- 4. Verify and collect ----------
+      - name: Verify and collect APKs
+        run: |
+          set -eu
+          mkdir -p artifacts
+          for flavor in admin block; do
+            apk="$SRC_DIR/android-app/build/outputs/apk/$flavor/$VARIANT/android-app-$flavor-$VARIANT.apk"
+            [[ -f "$apk" ]] || { echo "::error::Missing $apk"; exit 1; }
+            "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify "$apk"
+            if [[ "$flavor" == "admin" ]]; then name=Blockdesk-Admin; else name=Blockdesk-Forms; fi
+            cp "$apk" "artifacts/$name.apk"
+          done
+          ls -lh artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blockdesk-APKs-${{ env.VARIANT }}
+          path: artifacts/*.apk
+          if-no-files-found: error
+
+      # ---------- 5. Release ----------
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="v1.0.${GITHUB_RUN_NUMBER}-${VARIANT}"
+          flags=()
+          if [[ "$VARIANT" == "debug" ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" artifacts/Blockdesk-Admin.apk artifacts/Blockdesk-Forms.apk \
+            --target "$GITHUB_SHA" \
+            --title "Blockdesk $tag" \
+            --notes "Automated $VARIANT build #${GITHUB_RUN_NUMBER}.
+          - Blockdesk-Admin.apk - for the workspace owner
+          - Blockdesk-Forms.apk - for block members" \
+            "${flags[@]}"
